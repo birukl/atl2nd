@@ -54,9 +54,10 @@ PROMPT = (
 )
 
 # "processing" style messages from the bot (short messages containing these are skipped)
-PROCESSING_WORDS = (   # skipped on their own
-    "processing", "chatbot processes your", "please wait", "one moment", "just a moment", "working on",
-    "⏳", "🤔", "⌛",
+PROCESSING_WORDS = (   # skipped on their own (also when the message is long, up to 200 chars)
+    "processing", "please wait", "one moment", "just a moment", "working on",
+    "in progress", "image recognition", "processes your request",
+    "⏳", "🤔", "⌛", "⌨",
 )
 WEAK_WORDS = ("wait", "thinking", "typing", "generating", "loading")   # skipped only together with "..."
 # ad words (ads are ALSO skipped if they have image/media or url buttons)
@@ -81,10 +82,10 @@ def is_processing(text: str) -> bool:
         return True
     if re.fullmatch(r"[\W_]+", t):          # only dots / emoji / symbols
         return True
+    if len(t) < 200 and any(w in t for w in PROCESSING_WORDS):
+        return True
     if len(t) >= 80:                         # long text = a real answer
         return False
-    if any(w in t for w in PROCESSING_WORDS):
-        return True
     return ("..." in t or "…" in t) and any(w in t for w in WEAK_WORDS)
 
 
