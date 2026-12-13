@@ -1,0 +1,250 @@
+"""
+tg_ai_answer.py  -  Telethon userbot
+Channel post -> AI bot -> REAL answer (skips "processing" + ads) -> send to target
+
+    pip install telethon
+
+Switch ARMED:
+    False = only LISTEN (prints every post it sees, never answers)
+    True  = listen AND answer
+You can flip it while running:
+    - type  on / off / status  in the terminal, or
+    - send  on / off / status  to your "Saved Messages" (works on server/Colab/GitHub too)
+"""
+import asyncio
+import os
+import re
+import time
+
+from telethon import TelegramClient, events, utils
+from telethon.sessions import StringSession
+
+# ====================== SETTINGS ======================
+# On GitHub these come from Secrets / env. Locally the fallbacks after the comma are used.
+API_ID = int(os.environ.get("API_ID", "123456"))
+API_HASH = os.environ.get("API_HASH", "your_api_hash")
+SESSION_STRING = os.environ.get("SESSION_STRING")          # from gen_session.py
+SESSION = StringSession(SESSION_STRING) if SESSION_STRING else "tg_ai_answer"
+
+CHANNEL = os.environ.get("CHANNEL", "@channel_username")   # channel to watch (or -100xxxxxxxxxx)
+AI_BOT = os.environ.get("AI_BOT", "@chat_bot_username")    # the AI bot that answers
+TARGET = os.environ.get("TARGET") or None                  # "@someone" -> send there | None -> comment under the post
+
+ARMED = os.environ.get("ARMED", "false").lower() == "true" # False = listen only | True = answer
+# --- BACKUP MODE ---
+# Primary account: BACKUP_DELAY = 0  (answers at once)
+# Backup account : BACKUP_DELAY = 6  (gets its answer ready too, but waits until 6s after the post;
+#                  if one of OTHER_ACCOUNTS already commented, it stays quiet, if not, it answers)
+BACKUP_DELAY = float(os.environ.get("BACKUP_DELAY", "0"))
+OTHER_ACCOUNTS = {int(x) for x in os.environ.get("OTHER_ACCOUNTS", "").replace(" ", "").split(",") if x}  # numeric user ids
+ANSWER_TIMEOUT = 40              # seconds to wait for the bot's real answer
+DEBUG_ALL_CHATS = False          # True = print chat id of EVERY incoming message (to find the right id)
+
+PROMPT = (
+    "Answer like a real person typing fast in a chat. Reply with ONLY the answer: "
+    "a few words or one short sentence, casual, no markdown, no explanation, no reasoning. "
+    "If it has options (A/B/C/D), give just the letter and short text. "
+    "Same language as the question. If unsure, give your best short guess."
+)
+
+# "processing" style messages from the bot (short messages containing these are skipped)
+PROCESSING_WORDS = (
+    "processing", "thinking", "please wait", "wait", "typing", "generating",
+    "loading", "working on", "one moment", "just a moment", "⏳", "🤔", "⌛",
+)
+# ad words (ads are ALSO skipped if they have image/media or url buttons)
+AD_WORDS = ("http", "t.me/", "www.", "sponsor", "promo", "advert")
+# =====================================================
+
+client = TelegramClient(SESSION, API_ID, API_HASH)
+S = {"channel": None, "channel_id": None, "bot_id": None,
+     "fut": None, "sent_id": 0}
+
+
+# ---------- helpers ----------
+def set_armed(value: bool):
+    global ARMED
+    ARMED = value
+    print(f"[MODE] ARMED = {ARMED}  ->  {'ANSWERING' if ARMED else 'listening only'}")
+
+
+def is_processing(text: str) -> bool:
+    t = text.strip().lower()
+    if not t:
+        return True
+    if re.fullmatch(r"[\W_]+", t):          # only dots / emoji / symbols
+        return True
+    return len(t) < 80 and any(w in t for w in PROCESSING_WORDS)
+
+
+def is_ad(m) -> bool:
+    if m.media:                              # image / video / file / link preview = ad
+        return True
+    if m.buttons:                            # url buttons = ad
+        for row in m.buttons:
+            for b in row:
+                if getattr(b, "url", None):
+                    return True
+    t = (m.raw_text or "").lower()
+    return any(w in t for w in AD_WORDS)
+
+
+def clean(text: str) -> str:
+    text = text.strip()
+    return text[:500]
+
+
+# ---------- 1) watch the channel ----------
+@client.on(events.NewMessage())
+async def on_any_message(event):
+    if DEBUG_ALL_CHATS:
+        print(f"[DEBUG] chat_id={event.chat_id} msg={event.id}")
+
+    if event.chat_id != S["channel_id"]:
+        return
+
+    msg = event.message
+    text = msg.raw_text or ""
+    print(f"[LISTEN] post #{msg.id} | photo={bool(msg.photo)} | text={text[:60]!r}")
+
+    if not ARMED:
+        return                                # listening only
+    if not text and not msg.photo:
+        return
+    await ask_and_answer(msg)
+
+
+async def ask_and_answer(msg):
+    # new post replaces any old waiting one
+    old = S["fut"]
+    if old and not old.done():
+        old.cancel()
+
+    caption = f"{PROMPT}\n\nQUESTION:\n{msg.raw_text or ''}".strip()
+    t0 = time.perf_counter()
+
+    if msg.photo:                             # re-uses the photo, no download = fast
+        sent = await client.send_file(S["bot_id"], msg.photo, caption=caption)
+    else:
+        sent = await client.send_message(S["bot_id"], caption)
+
+    fut = client.loop.create_future()         # set right after send, no await between
+    S["fut"], S["sent_id"] = fut, sent.id
+
+    try:
+        answer = await asyncio.wait_for(fut, ANSWER_TIMEOUT)
+    except asyncio.TimeoutError:
+        print(f"[TIMEOUT] no real answer for post #{msg.id}")
+        return
+    except asyncio.CancelledError:
+        print(f"[SKIP] post #{msg.id} replaced by a newer post")
+        return
+
+    # backup logic: wait until BACKUP_DELAY (counted from the post), then see if someone already answered
+    if BACKUP_DELAY > 0:
+        wait = BACKUP_DELAY - (time.perf_counter() - t0)
+        if wait > 0:
+            await asyncio.sleep(wait)
+        if not TARGET and await already_answered(msg.id):
+            print(f"[BACKUP] another account already answered post #{msg.id} -> staying quiet")
+            return
+        print(f"[BACKUP] nobody answered post #{msg.id} -> answering now")
+
+    if TARGET:
+        await client.send_message(TARGET, answer)
+    else:
+        await client.send_message(S["channel"], answer, comment_to=msg.id)
+    print(f"[ANSWER] {answer!r}  ({time.perf_counter() - t0:.1f}s)")
+
+
+async def already_answered(post_id) -> bool:
+    """True if one of OTHER_ACCOUNTS already commented under this post."""
+    if not OTHER_ACCOUNTS:
+        return False
+    try:
+        async for m in client.iter_messages(S["channel"], reply_to=post_id, limit=30):
+            if m.sender_id in OTHER_ACCOUNTS:
+                return True
+    except Exception as e:
+        print(f"[BACKUP] could not read comments: {e!r}")
+    return False
+
+
+# ---------- 2) read the bot's replies (new messages AND edits) ----------
+async def on_bot_message(event):
+    if not event.is_private or event.sender_id != S["bot_id"]:
+        return
+    fut = S["fut"]
+    m = event.message
+    if not fut or fut.done() or m.id <= S["sent_id"]:
+        return
+
+    if is_ad(m):
+        print("[BOT] ad skipped")
+        return
+    text = m.raw_text or ""
+    if is_processing(text):
+        print(f"[BOT] processing skipped: {text[:30]!r}")
+        return                                # if it is edited later, MessageEdited catches it
+
+    fut.set_result(clean(text))
+
+
+client.add_event_handler(on_bot_message, events.NewMessage())
+client.add_event_handler(on_bot_message, events.MessageEdited())
+
+
+# ---------- 3) ON/OFF from Saved Messages ----------
+@client.on(events.NewMessage(chats="me", outgoing=True))
+async def on_saved(event):
+    t = (event.raw_text or "").strip().lower()
+    if t in ("on", "/on"):
+        set_armed(True)
+        await event.respond("ARMED = True")
+    elif t in ("off", "/off"):
+        set_armed(False)
+        await event.respond("ARMED = False")
+    elif t in ("status", "/status"):
+        await event.respond(f"ARMED = {ARMED}")
+
+
+# ---------- 4) ON/OFF from terminal ----------
+async def console():
+    loop = asyncio.get_running_loop()
+    while True:
+        try:
+            cmd = (await loop.run_in_executor(None, input)).strip().lower()
+        except (EOFError, OSError):           # no terminal (server/Colab) -> use Saved Messages
+            return
+        if cmd in ("on", "1", "true"):
+            set_armed(True)
+        elif cmd in ("off", "0", "false"):
+            set_armed(False)
+        elif cmd == "status":
+            print(f"[MODE] ARMED = {ARMED}")
+
+
+# ---------- main ----------
+async def main():
+    await client.start()
+    me = await client.get_me()
+    await client.get_dialogs()                # fills the cache so ids/usernames resolve
+
+    S["channel"] = await client.get_entity(CHANNEL)
+    S["channel_id"] = utils.get_peer_id(S["channel"])
+    bot = await client.get_entity(AI_BOT)
+    S["bot_id"] = bot.id
+
+    print(f"[START] account : {me.first_name} (@{me.username})  id={me.id}")
+    print(f"[START] channel : {getattr(S['channel'], 'title', CHANNEL)}  id={S['channel_id']}")
+    print(f"[START] ai bot  : @{bot.username}")
+    print(f"[START] backup  : delay={BACKUP_DELAY}s  others={sorted(OTHER_ACCOUNTS) or '-'}")
+    print(f"[START] target  : {TARGET or 'comment under the post'}")
+    set_armed(ARMED)
+    print("[READY] listening...  (type on / off / status)")
+
+    asyncio.create_task(console())
+    await client.run_until_disconnected()
+
+
+client.loop.run_until_complete(main())
