@@ -12,6 +12,7 @@ You can flip it while running:
     - send  on / off / status  to your "Saved Messages" (works on server/Colab/GitHub too)
 """
 import asyncio
+import io
 import os
 import re
 import time
@@ -53,10 +54,11 @@ PROMPT = (
 )
 
 # "processing" style messages from the bot (short messages containing these are skipped)
-PROCESSING_WORDS = (
-    "processing", "thinking", "please wait", "wait", "typing", "generating",
-    "loading", "working on", "one moment", "just a moment", "⏳", "🤔", "⌛",
+PROCESSING_WORDS = (   # skipped on their own
+    "processing", "please wait", "one moment", "just a moment", "working on",
+    "⏳", "🤔", "⌛",
 )
+WEAK_WORDS = ("wait", "thinking", "typing", "generating", "loading")   # skipped only together with "..."
 # ad words (ads are ALSO skipped if they have image/media or url buttons)
 AD_WORDS = ("http", "t.me/", "www.", "sponsor", "promo", "advert")
 # =====================================================
@@ -79,7 +81,11 @@ def is_processing(text: str) -> bool:
         return True
     if re.fullmatch(r"[\W_]+", t):          # only dots / emoji / symbols
         return True
-    return len(t) < 80 and any(w in t for w in PROCESSING_WORDS)
+    if len(t) >= 80:                         # long text = a real answer
+        return False
+    if any(w in t for w in PROCESSING_WORDS):
+        return True
+    return ("..." in t or "…" in t) and any(w in t for w in WEAK_WORDS)
 
 
 def is_ad(m) -> bool:
@@ -110,7 +116,8 @@ async def on_any_message(event):
 
     msg = event.message
     text = msg.raw_text or ""
-    print(f"[LISTEN] post #{msg.id} | photo={bool(msg.photo)} | text={text[:60]!r}")
+    lag = time.time() - msg.date.timestamp()   # how late Telegram delivered the post to us
+    print(f"[LISTEN] post #{msg.id} | lag={lag:.1f}s | photo={bool(msg.photo)} | text={text[:60]!r}")
 
     if not ARMED:
         return                                # listening only
@@ -128,13 +135,20 @@ async def ask_and_answer(msg):
     caption = f"{PROMPT}\n\nQUESTION:\n{msg.raw_text or ''}".strip()
     t0 = time.perf_counter()
 
-    if msg.photo:                             # re-uses the photo, no download = fast
-        sent = await client.send_file(S["bot_id"], msg.photo, caption=caption)
+    if msg.photo:
+        try:                                  # re-uses the photo, no download = fast
+            sent = await client.send_file(S["bot_id"], msg.photo, caption=caption)
+        except Exception as e:                # e.g. channel with "restrict saving content"
+            print(f"[PHOTO] send by reference failed ({e.__class__.__name__}) -> download + upload")
+            buf = io.BytesIO(await msg.download_media(file=bytes))
+            buf.name = "question.jpg"
+            sent = await client.send_file(S["bot_id"], buf, caption=caption)
     else:
         sent = await client.send_message(S["bot_id"], caption)
 
     fut = client.loop.create_future()         # set right after send, no await between
     S["fut"], S["sent_id"] = fut, sent.id
+    t_sent = time.perf_counter()
 
     try:
         answer = await asyncio.wait_for(fut, ANSWER_TIMEOUT)
@@ -144,6 +158,8 @@ async def ask_and_answer(msg):
     except asyncio.CancelledError:
         print(f"[SKIP] post #{msg.id} replaced by a newer post")
         return
+
+    t_got = time.perf_counter()
 
     # backup logic: wait until BACKUP_DELAY (counted from the post), then see if someone already answered
     if BACKUP_DELAY > 0:
@@ -155,11 +171,15 @@ async def ask_and_answer(msg):
             return
         print(f"[BACKUP] nobody answered post #{msg.id} -> answering now")
 
+    t_ready = time.perf_counter()
     if TARGET:
         await client.send_message(TARGET, answer)
     else:
         await client.send_message(S["channel"], answer, comment_to=msg.id)
-    print(f"[ANSWER] {answer!r}  ({time.perf_counter() - t0:.1f}s)")
+    t_end = time.perf_counter()
+    print(f"[ANSWER] {answer!r}")
+    print(f"[TIME] send_to_bot={t_sent - t0:.2f}s | bot_reply={t_got - t_sent:.2f}s | "
+          f"backup_wait={t_ready - t_got:.2f}s | post_answer={t_end - t_ready:.2f}s | total={t_end - t0:.2f}s")
 
 
 async def already_answered(post_id) -> bool:
