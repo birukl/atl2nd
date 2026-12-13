@@ -26,9 +26,14 @@ API_HASH = os.environ.get("API_HASH", "your_api_hash")
 SESSION_STRING = os.environ.get("SESSION_STRING")          # from gen_session.py
 SESSION = StringSession(SESSION_STRING) if SESSION_STRING else "tg_ai_answer"
 
-CHANNEL = os.environ.get("CHANNEL", "@channel_username")   # channel to watch (or -100xxxxxxxxxx)
-AI_BOT = os.environ.get("AI_BOT", "@chat_bot_username")    # the AI bot that answers
-TARGET = os.environ.get("TARGET") or None                  # "@someone" -> send there | None -> comment under the post
+def peer(v):
+    """'@name' and 'name' both work; a numeric id like -1001234567890 becomes an int."""
+    v = (v or "").strip()
+    return int(v) if re.fullmatch(r"-?\d+", v) else (v or None)
+
+CHANNEL = peer(os.environ.get("CHANNEL", "@channel_username"))   # channel to watch (with or without @, or -100xxxxxxxxxx)
+AI_BOT = peer(os.environ.get("AI_BOT", "@chat_bot_username"))    # the AI bot that answers
+TARGET = peer(os.environ.get("TARGET"))                          # "@someone" -> send there | None -> comment under the post
 
 ARMED = os.environ.get("ARMED", "false").lower() == "true" # False = listen only | True = answer
 # --- BACKUP MODE ---
