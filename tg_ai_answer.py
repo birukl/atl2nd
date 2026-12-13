@@ -55,7 +55,7 @@ PROMPT = (
 
 # "processing" style messages from the bot (short messages containing these are skipped)
 PROCESSING_WORDS = (   # skipped on their own
-    "processing", "please wait", "one moment", "just a moment", "working on",
+    "processing", "chatbot processes your", "please wait", "one moment", "just a moment", "working on",
     "⏳", "🤔", "⌛",
 )
 WEAK_WORDS = ("wait", "thinking", "typing", "generating", "loading")   # skipped only together with "..."
