@@ -95,6 +95,20 @@ def is_processing(text: str) -> bool:
     return ("..." in t or "…" in t) and any(w in t for w in WEAK_WORDS)
 
 
+def answer_text(m) -> str:
+    """Bot message text WITHOUT the 'Reasoning ...' quote block (only the final answer is left)."""
+    text = m.raw_text or ""
+    quotes = [e for e in (m.entities or []) if isinstance(e, types.MessageEntityBlockquote)]
+    if quotes:
+        t = utils.add_surrogate(text)         # Telegram offsets are UTF-16
+        for e in sorted(quotes, key=lambda e: e.offset, reverse=True):
+            t = t[:e.offset] + t[e.offset + e.length:]
+        text = utils.del_surrogate(t)
+    elif re.match(r"\s*reasoning\b", text, re.I) and "\n\n" in text:
+        text = text.split("\n\n")[-1]       # fallback: reasoning written as plain text
+    return text.strip()
+
+
 def is_ad(m) -> bool:
     if m.media:                              # image / video / file / link preview = ad
         return True
@@ -103,7 +117,7 @@ def is_ad(m) -> bool:
             for b in row:
                 if getattr(b, "url", None):
                     return True
-    t = (m.raw_text or "").lower()
+    t = answer_text(m).lower()
     return any(w in t for w in AD_WORDS)
 
 
@@ -236,7 +250,7 @@ async def on_bot_message(event):
     if is_ad(m):
         print("[BOT] ad skipped")
         return
-    text = m.raw_text or ""
+    text = answer_text(m)
     if is_processing(text):
         print(f"[BOT] processing skipped: {text[:30]!r}")
         return                                # if it is edited later, MessageEdited catches it
